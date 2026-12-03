@@ -235,6 +235,7 @@ The tray window covers the common case. Everything lives in
 | Field | Meaning |
 |---|---|
 | `client_id` | Application ID; empty turns the entry off |
+| `use_game_pid` | Defaults to using the game PID when a single process is identified. Set to `false` and restart the detector to test with the daemon PID. Use `--scan` to see the published PID and application ID. [Testing Recent Activity](docs/RECENT-ACTIVITY.md). |
 | `details`, `state` | first and second line |
 | `large_text`, `large_image` | image tooltip; an Art Asset name or an image URL |
 | `type` | `0` playing, `2` listening, `3` watching |

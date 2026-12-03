@@ -38,7 +38,7 @@ import urllib.parse
 import urllib.request
 import zlib
 
-VERSION = "1.5.8"
+VERSION = "1.5.9"
 
 PRISM = pathlib.Path.home() / ".local/share/PrismLauncher/instances"
 
@@ -308,6 +308,27 @@ def running(proc):
     if callable(proc):
         return proc()
     return bool(detect(proc, {}))
+
+
+def presence_pid(hit, game, key=""):
+    """Use o processo identificado para jogos. Midia e deteccoes ambiguas
+    continuam pertencendo ao daemon."""
+    if game.get("use_game_pid", True) and game.get("type", 0) in (0, 5):
+        if isinstance(hit, (list, tuple)):
+            if len(hit) > 1:
+                # cs2.sh e cs2 casam com a regra normalizada; apenas um tem
+                # o nome exato do binario em /proc/PID/exe.
+                rules = entry_rules(key, game)
+                hit = [proc for proc in hit if isinstance(proc, Proc) and
+                       any(basename(proc.exe.removesuffix(" (deleted)")) in rule["exe"]
+                           and proc_matches(proc, rule) for rule in rules)]
+            if len(hit) == 1:
+                hit = hit[0]
+        if isinstance(hit, Proc):
+            hit = hit.pid
+        if type(hit) is int and hit > 0:
+            return hit
+    return os.getpid()
 
 
 def hit_start(hit):
@@ -3519,7 +3540,7 @@ def legacy_activity(activity):
     return out
 
 
-def clear_presence(client_id):
+def clear_presence(client_id, pid=None):
     """Apaga do Discord a presenca desse app.
 
     Necessario porque o cliente mantem a ultima atividade publicada mesmo
@@ -3531,7 +3552,7 @@ def clear_presence(client_id):
         return  # Discord fechado: nao ha presenca pendurada para apagar
     try:
         send(sock, 1, {"cmd": "SET_ACTIVITY",
-                       "args": {"pid": os.getpid(), "activity": None},
+                       "args": {"pid": pid or os.getpid(), "activity": None},
                        "nonce": str(time.time())})
     except (OSError, ValueError, ConnectionError, IPCError):
         pass
@@ -3673,13 +3694,14 @@ def session(key, game):
     sock = ipc_connect(game["client_id"], link)
     if not sock:
         return
+    pid = presence_pid(hit, game, key)
     opened = time.time()
     sent = [time.monotonic()]  # ultima vez que a atividade foi mandada
 
     def publish(activity, again=False):
         send(sock, 1, {
             "cmd": "SET_ACTIVITY",
-            "args": {"pid": os.getpid(), "activity": activity},
+            "args": {"pid": pid, "activity": activity},
             "nonce": str(time.time()),
         })
         sent[0] = time.monotonic()
@@ -3695,7 +3717,7 @@ def session(key, game):
             marca = " [sem tempo]"
         texto = " | ".join(filter(None, (activity.get("details"), activity.get("state"))))
         log(f"publicou {game['large_text']}: {texto or '(so o nome)'}{marca}")
-        status_showing(key, game, activity)
+        status_showing(key, game, activity, pid=pid)
 
     published, refused, missing, legacy = None, None, None, False
     retry_at, retry_wait, closed = 0.0, REFUSED_RETRY, False
@@ -3751,6 +3773,8 @@ def session(key, game):
                 if not hit:
                     state = None
                     break
+                if presence_pid(hit, game, key) != pid:
+                    return  # o finally apaga o PID antigo; watch abre a nova sessao
                 if (state is None or time.monotonic() >= next_state
                         or RELOADS[0] != reloads):
                     state = current_state()
@@ -3763,7 +3787,7 @@ def session(key, game):
         if not closed:
             try:
                 send(sock, 1, {"cmd": "SET_ACTIVITY",
-                               "args": {"pid": os.getpid(), "activity": None},
+                               "args": {"pid": pid, "activity": None},
                                "nonce": str(time.time())})
                 cleared = True
                 if published:
@@ -3773,7 +3797,7 @@ def session(key, game):
         sock.close()
         # fechada pelo outro lado, a presenca ja saiu junto: o Vesktop passa o
         # fim da conexao para o servidor de RPC do proprio Discord, que apaga
-        status_showing(key, game, stale=bool(published) and not cleared and not closed)
+        status_showing(key, game, pid=pid, stale=bool(published) and not cleared and not closed)
 
 
 def watch(key, game):
@@ -3832,20 +3856,25 @@ def update_status(change):
             pass
 
 
-def status_showing(key, game, activity=None, stale=False):
+def status_showing(key, game, activity=None, stale=False, pid=None):
     """Marca o que uma sessao publicou, ou desmarca quando ela sai (sem
     activity). stale: a sessao saiu sem conseguir apagar, entao o client_id
     fica anotado para a proxima execucao apagar."""
+    pid = pid or os.getpid()
+
     def change(status):
         showing, client_id = status["showing"], game.get("client_id")
         if activity is not None:
-            showing[key] = {"name": game["large_text"], "client_id": client_id,
+            showing[key] = {"name": game["large_text"], "client_id": client_id, "pid": pid,
                             "details": activity.get("details"), "state": activity.get("state")}
             return
         showing.pop(key, None)
-        ids = set(status["stale"])
-        (ids.add if stale else ids.discard)(client_id)
-        status["stale"] = sorted(i for i in ids if i)
+        target = {"client_id": client_id, "pid": pid}
+        pending = status["stale"]
+        if stale and target not in pending:
+            pending.append(target)
+        elif not stale and target in pending:
+            pending.remove(target)
     update_status(change)
 
 
@@ -3857,7 +3886,23 @@ def daemon_alive(pid):
         return False
 
 
-def leftover_ids(all_ids):
+def recorded_targets(data):
+    """Aceita o formato antigo, que sempre publicava com o PID do daemon."""
+    targets = []
+    showing = data.get("showing") or {}
+    entries = list(showing.values()) if isinstance(showing, dict) else []
+    for entry in data.get("stale") or []:
+        entries.append({"client_id": entry} if isinstance(entry, str) else entry)
+    for entry in entries:
+        if isinstance(entry, dict):
+            client = entry.get("client_id")
+            pid = entry.get("pid", data.get("pid"))
+            if isinstance(client, str) and client and type(pid) is int and pid > 0:
+                targets.append((client, pid))
+    return list(dict.fromkeys(targets))
+
+
+def leftover_targets(all_ids):
     """Client ids que a execucao anterior pode ter deixado no Discord.
 
     Cada conexao conta: o Discord segura conexoes repetidas do mesmo app
@@ -3871,13 +3916,10 @@ def leftover_ids(all_ids):
         data = json.loads(status_path().read_text())
         pid = int(data["pid"])
     except (OSError, ValueError, KeyError, TypeError):
-        return list(all_ids)
+        return [(client, os.getpid()) for client in all_ids]
     if pid != os.getpid() and daemon_alive(pid) and not data.get("stopped"):
         return []  # outro daemon rodando: o que esta no ar e dele
-    ids = [v.get("client_id") for v in (data.get("showing") or {}).values()
-           if isinstance(v, dict)]
-    ids += data.get("stale") or []
-    return [i for i in dict.fromkeys(ids) if isinstance(i, str) and i]
+    return recorded_targets(data)
 
 
 def paused_until(data=None):
@@ -4322,9 +4364,30 @@ def update_cli(install):
     return 0
 
 
+def scan_id_source(client, game, catalog):
+    if not client:
+        return "sem ID"
+    if (catalog is not None and client in catalog) or client == game.get("catalog_client_id"):
+        return "catalogo do Discord"
+    if client == game.get("manual_client_id"):
+        return "ID informado manualmente"
+    if catalog is None:
+        return "origem nao verificada (sem cache do catalogo)"
+    return "fora do catalogo em cache"
+
+
 def scan_report():
     """--scan: o que esta aberto agora, por qual processo, desde quando."""
     load_config()
+    try:
+        catalog = {app["id"] for app in json.loads(detectable_cache().read_text())}
+    except (OSError, ValueError, KeyError, TypeError):
+        catalog = None
+    try:
+        status = json.loads(status_path().read_text())
+        showing = status["showing"] if daemon_alive(status["pid"]) else {}
+    except (OSError, ValueError, KeyError, TypeError):
+        showing = {}
     lines = [f"discord-game-presence {VERSION}",
              f"sockets IPC: {', '.join(ipc_candidates()) or 'nenhum'}"]
     until = paused_until()
@@ -4357,6 +4420,15 @@ def scan_report():
             off = f"  [mostra: {level}]"
         lines.append(f"{mark}  {game['large_text']}{off}"
                      + (f"\n         {why}{since}" if hit else ""))
+        published = showing.get(key) or {}
+        if hit or published:
+            client = published.get("client_id") or game.get("client_id")
+            source = scan_id_source(client, game, catalog)
+            lines.append(f"         client_id: {client or '-'} ({source})")
+            if published:
+                lines.append(f"         PID enviado ao Discord: {published.get('pid', status['pid'])}")
+            else:
+                lines.append("         sem publicacao ativa")
     found = media_now()
     if found:
         lines += ["", "players MPRIS:"]
@@ -4393,8 +4465,8 @@ def main():
     # apagar a presenca que ele deixou
     ids = list(dict.fromkeys(game["client_id"] for game in GAMES.values()
                              if game.get("client_id")))
-    for client_id in leftover_ids(ids):  # restos de uma execucao anterior
-        clear_presence(client_id)
+    for client_id, pid in leftover_targets(ids):  # restos de uma execucao anterior
+        clear_presence(client_id, pid)
 
     threads = []
 
@@ -4405,9 +4477,9 @@ def main():
         for thread in threads:
             thread.join(timeout=max(0.1, deadline - time.monotonic()))
         with _STATUS_LOCK:  # rede de seguranca, so para o que nao fechou
-            left = [v["client_id"] for v in _STATUS["showing"].values()] + _STATUS["stale"]
-        for client_id in dict.fromkeys(filter(None, left)):
-            clear_presence(client_id)
+            left = recorded_targets({"pid": os.getpid(), **_STATUS})
+        for client_id, pid in left:
+            clear_presence(client_id, pid)
         update_status(lambda s: s.update(showing={}, stale=[], stopped=True))
         log("encerrado")
         os._exit(0)

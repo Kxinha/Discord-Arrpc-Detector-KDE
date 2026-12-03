@@ -385,6 +385,7 @@ player MPRIS com o serviço reconhecido.
 | Campo | Para que serve |
 |---|---|
 | `client_id` | Application ID. Vazio desliga a entrada |
+| `use_game_pid` | Por padrão, envia o PID do jogo quando identifica um único processo. Use `false` e reinicie o detector para testar com o PID do daemon. O `--scan` mostra o PID enviado e o Application ID da presença ativa. |
 | `details` | primeira linha da presença |
 | `state` | segunda linha |
 | `large_text` | texto ao passar o mouse na imagem |

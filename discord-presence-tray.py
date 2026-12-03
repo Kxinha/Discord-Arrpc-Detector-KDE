@@ -708,6 +708,7 @@ class AppWindow(Gtk.Window):
                 games.pop(self.proc, None)
             games[program] = entry
             name = details
+        entry["manual_client_id"] = app_id
         write_config(config)
         restart_daemon()
         notify(f"{name} saved. Discord will show it while it is open.")
@@ -1610,6 +1611,7 @@ class Tray:
         games = self.config.setdefault("games", {})
         entry = {
             "client_id": found["client_id"],
+            "catalog_client_id": found["client_id"],
             "details": found["name"],
             "state": "Playing",
             "large_text": found["name"],
@@ -1682,9 +1684,19 @@ class Tray:
         ids = {game.get("client_id") for game in self.builtin_games().values()}
         ids |= {game.get("client_id")
                 for game in (self.config.get("games") or {}).values()}
-        for client_id in filter(None, ids):
+        try:
+            status = json.loads(self.daemon.status_path().read_text())
+            targets = self.daemon.recorded_targets(status)
+        except (AttributeError, OSError, ValueError, TypeError):
+            targets = []
+        recorded = {client for client, pid in targets}
+        targets.extend((client, None) for client in ids if client and client not in recorded)
+        for client_id, pid in targets:
             try:
-                self.daemon.clear_presence(client_id)
+                if pid is None:
+                    self.daemon.clear_presence(client_id)
+                else:
+                    self.daemon.clear_presence(client_id, pid)
             except Exception:
                 pass
         GLib.idle_add(notify, "Cleared any leftover presence.")

@@ -4,6 +4,14 @@ Release notes for each version. GitHub Actions publishes the section of a
 version as the notes of its release (see docs/RELEASING.md). Older versions
 are described on the [releases page](https://github.com/gabrielmf1998/Discord-Arrpc-Detector-KDE/releases).
 
+## 1.5.9
+
+Games publish Rich Presence with their own process ID on Linux.
+
+* CS2 uses the native game process when Steam also runs the cs2.sh launcher. Closing the game clears the same process ID. CS2 appeared in Recent Activity after a live test on Vesktop.
+* The scan report shows the published PID and Discord application ID. Set `use_game_pid` to `false` for a game to compare with the previous behavior.
+* No Linux, a presença do CS2 usa o PID do jogo mesmo com o script da Steam aberto. O CS2 apareceu em Atividade recente no teste com o Vesktop.
+
 ## 1.5.8
 
 Tested on every distro the README promises.

@@ -48,7 +48,7 @@ def load_daemon():
 
 class FakeDiscord:
     def __init__(self, path):
-        self.events = []  # (hora, client_id, activity)
+        self.events = []  # (hora, client_id, activity, pid)
         self.refused = []  # atividades com campos que este Discord nao conhece
         self.handshakes = []  # (hora, client_id): cada conexao nova
         self.conns = []
@@ -116,7 +116,7 @@ class FakeDiscord:
                                                       "message": "child \"activity\" fails"}})
                         continue
                     with self.lock:
-                        self.events.append((time.time(), client, activity))
+                        self.events.append((time.time(), client, activity, body["args"]["pid"]))
                     self.reply(conn, 1, {"cmd": body["cmd"], "evt": None,
                                          "nonce": body.get("nonce"), "data": activity})
         except (ConnectionError, OSError, ValueError):
@@ -187,6 +187,7 @@ def main():
         shown = discord.wait(lambda e: e[1] == CLIENT and e[2], 20)
         check("publicou a presenca do jogo, pulando o socket velho", bool(shown))
         if shown:
+            check("publicou com o PID do jogo Wine", shown[3] == game.pid)
             start = shown[2]["timestamps"]["start"]
             check("tempo conta desde que o jogo abriu, nao desde o daemon",
                   abs(start - game_started) <= 2 and start < daemon_started - 1,
@@ -200,6 +201,10 @@ def main():
                 showing = {}
             check("arquivo de estado diz o que esta publicado",
                   showing.get("fakegame.exe", {}).get("name") == "Jogo Falso", str(showing))
+            scan = subprocess.check_output([sys.executable, "-I", str(DAEMON), "--scan"],
+                                           env=env, text=True, timeout=15)
+            check("scan mostra o PID publicado e a identidade RPC",
+                  f"PID enviado ao Discord: {game.pid}" in scan and f"client_id: {CLIENT}" in scan)
             check("Discord antigo recusou os campos novos e saiu a versao sem eles",
                   bool(discord.refused) and not any(k in shown[2] for k in NEW_FIELDS),
                   f"{len(discord.refused)} recusa(s)")
@@ -209,6 +214,7 @@ def main():
         game.wait()
         closed = discord.wait(lambda e: e[1] == CLIENT and e[2] is None
                               and e[0] > killed, 15)
+        check("apagou com o mesmo PID do jogo", closed and closed[3] == game.pid)
         delay = closed[0] - killed if closed else None
         check("apagou a presenca em ate 6 s depois do jogo fechar (iscas abertas)",
               bool(closed) and delay <= 6, f"{delay:.1f}s" if closed else "nao apagou")
@@ -218,6 +224,7 @@ def main():
         again = discord.wait(lambda e: e[1] == CLIENT and e[2] and e[0] > later, 15)
         check("detectou o jogo de novo ao reabrir", bool(again))
         if again:
+            check("usou o PID do jogo reaberto", again[3] == game.pid)
             check("novo tempo para a nova sessao",
                   again[2]["timestamps"]["start"] >= int(later) - 1)
             check("sessao nova tenta os campos novos uma vez so",
@@ -292,6 +299,7 @@ def main():
         logs.append(daemon.stdout.read())
         daemon.wait(timeout=10)
 
+        games["fakegame.exe"]["use_game_pid"] = False
         # pausa "ate eu retomar": a bandeja tira a pausa e acorda o daemon
         (config / "discord-game-presence.json").write_text(json.dumps(
             {"games": games, "pause": {"until": None}}))
@@ -302,6 +310,7 @@ def main():
         mark = time.time()
         daemon.send_signal(signal.SIGHUP)
         back = discord.wait(lambda e: e[1] == CLIENT and e[2] and e[0] > mark, 10)
+        check("modo de comparacao envia o PID do daemon", back and back[3] == daemon.pid)
         check("retomar com SIGHUP publica na hora, sem esperar a conferencia",
               bool(back) and back[0] - mark < 3,
               f"{back[0] - mark:.1f}s" if back else "nao publicou")

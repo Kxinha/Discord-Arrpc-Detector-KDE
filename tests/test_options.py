@@ -330,23 +330,24 @@ class StatusFile(unittest.TestCase):
         game = {"large_text": "YouTube", "client_id": "42"}
         dgp.status_showing("youtube", game, {"details": "x"})
         dgp.status_showing("youtube", game, stale=True)
-        self.assertEqual(json.loads(self.path.read_text())["stale"], ["42"])
+        self.assertEqual(json.loads(self.path.read_text())["stale"], [{"client_id": "42", "pid": os.getpid()}])
         dgp.status_showing("youtube", game, {"details": "x"})  # outra sessao
         dgp.status_showing("youtube", game)  # essa apagou
         self.assertEqual(json.loads(self.path.read_text())["stale"], [])
 
     def test_leftovers_to_clear_at_start(self):
         everything = ["1", "2", "3"]
-        self.assertEqual(dgp.leftover_ids(everything), everything)  # boot, versao antiga
+        fallback = [(client, os.getpid()) for client in everything]
+        self.assertEqual(dgp.leftover_targets(everything), fallback)  # boot, versao antiga
         self.path.parent.mkdir(parents=True, exist_ok=True)
         dead = subprocess.Popen(["true"])
         dead.wait()
         self.path.write_text(json.dumps({"pid": dead.pid, "stopped": True, "showing": {},
                                          "stale": []}))
-        self.assertEqual(dgp.leftover_ids(everything), [])  # saiu limpo: nada a apagar
+        self.assertEqual(dgp.leftover_targets(everything), [])  # saiu limpo: nada a apagar
         self.path.write_text(json.dumps({"pid": dead.pid, "stopped": False, "stale": ["3"],
                                          "showing": {"a": {"client_id": "2"}, "b": "lixo"}}))
-        self.assertEqual(dgp.leftover_ids(everything), ["2", "3"])  # caiu com isso no ar
+        self.assertEqual(dgp.leftover_targets(everything), [("2", dead.pid), ("3", dead.pid)])  # caiu com isso no ar
         alive = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)",
                                   "discord-game-presence"])
         self.addCleanup(alive.wait)
@@ -357,9 +358,42 @@ class StatusFile(unittest.TestCase):
         while not dgp.daemon_alive(alive.pid) and time.monotonic() < deadline:
             time.sleep(0.01)
         self.path.write_text(json.dumps({"pid": alive.pid, "showing": {"a": {"client_id": "2"}}}))
-        self.assertEqual(dgp.leftover_ids(everything), [])  # outro daemon rodando
+        self.assertEqual(dgp.leftover_targets(everything), [])  # outro daemon rodando
         self.path.write_text("{quebrado")
-        self.assertEqual(dgp.leftover_ids(everything), everything)
+        self.assertEqual(dgp.leftover_targets(everything), fallback)
+
+    def test_cleanup_tracks_each_game_pid(self):
+        game = {"large_text": "Game", "client_id": "42"}
+        dgp.status_showing("game", game, pid=123, stale=True)
+        dgp.status_showing("game", game, {"details": "Playing"}, pid=234)
+        self.assertEqual(dgp.leftover_targets([]), [("42", 234), ("42", 123)])
+        dgp.status_showing("game", game, pid=234)
+        self.assertEqual(dgp.leftover_targets([]), [("42", 123)])
+
+    def test_scan_reports_evidence_for_current_id(self):
+        source = dgp.scan_id_source
+        self.assertEqual(source("42", {}, {"42"}), "catalogo do Discord")
+        self.assertEqual(source("42", {"catalog_client_id": "42"}, None), "catalogo do Discord")
+        self.assertEqual(source("17", {"manual_client_id": "17"}, None), "ID informado manualmente")
+        self.assertIn("nao verificada", source("17", {"catalog_client_id": "42"}, None))
+
+    def test_cs2_native_binary_and_launcher(self):
+        wrapper = dgp.Proc(100, ["/bin/bash", "/steam/cs2.sh"], "cs2.sh", "/usr/bin/bash")
+        native = dgp.Proc(101, ["/steam/cs2"], "cs2", "/steam/cs2")
+        game = dgp.GAMES["cs2"]
+        hits = [wrapper, native]
+        self.assertEqual(dgp.presence_pid(hits, game, "cs2"), 101)
+        hits.append(dgp.Proc(102, ["/steam/cs2"], "cs2", "/steam/cs2"))
+        self.assertEqual(dgp.presence_pid(hits, game, "cs2"), os.getpid())
+
+    def test_pid_for_game_and_media(self):
+        proc = dgp.Proc(123, ["game"])
+        for hit in ([proc], proc, 123):
+            self.assertEqual(dgp.presence_pid(hit, {}), 123)
+        for hit in (True, "browser tab", [proc, dgp.Proc(234, ["game"])]):
+            self.assertEqual(dgp.presence_pid(hit, {}), os.getpid())
+        self.assertEqual(dgp.presence_pid(proc, {"type": 3}), os.getpid())
+        self.assertEqual(dgp.presence_pid(proc, {"use_game_pid": False}), os.getpid())
 
     def test_threads_do_not_lose_updates(self):
         game = {"large_text": "x", "client_id": "1"}
