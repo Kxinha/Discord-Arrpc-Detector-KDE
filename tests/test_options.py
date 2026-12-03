@@ -482,10 +482,13 @@ class Suggestions(unittest.TestCase):
             self.skipTest(f"sem GTK/AppIndicator: {error}")
         path = pathlib.Path(self.dir.name) / "status.json"
         fake = type("Daemon", (), {"status_path": staticmethod(lambda: path)})
-        daemon = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)",
-                                   "discord-game-presence"])
+        daemon = subprocess.Popen(
+            [sys.executable, "-c", "import time; print('ready', flush=True); time.sleep(30)",
+             "discord-game-presence"], stdout=subprocess.PIPE, text=True)
+        self.addCleanup(daemon.stdout.close)
         self.addCleanup(daemon.wait)
         self.addCleanup(daemon.kill)
+        self.assertEqual(daemon.stdout.readline().strip(), "ready")
         path.write_text(json.dumps({"pid": daemon.pid, "showing": {"youtube": {}}}))
         self.assertEqual(set(tray.daemon_status(fake)["showing"]), {"youtube"})
         path.write_text(json.dumps({"pid": os.getpid(), "showing": {}}))  # nao e o daemon
