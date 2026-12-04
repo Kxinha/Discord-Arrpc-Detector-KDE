@@ -1,6 +1,6 @@
 # Tested distributions
 
-Version **1.5.9**, run on 2026-12-02 with `tests/distros/run.sh`.
+Version **1.5.10**, run on 2026-12-04 with `tests/distros/run.sh`.
 
 Each distro runs in a container with **systemd as PID 1**, a normal user with a real `systemctl --user` manager and session bus, and a headless X server. The app is installed the two ways the README offers (the `curl | bash` installer and the native package), then used the way a person uses it: a fake game is started and must reach a fake Discord socket, the tray must register with a StatusNotifier host (the protocol Plasma uses) and its menu is clicked over D-Bus. Nothing touches a real Discord account.
 
