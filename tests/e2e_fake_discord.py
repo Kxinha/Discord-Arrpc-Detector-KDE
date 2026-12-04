@@ -147,12 +147,6 @@ def main():
     run.mkdir()
     config.mkdir()
 
-    # socket velho na frente: arquivo existe, ninguem escuta
-    stale = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    stale.bind(str(run / "discord-ipc-0"))
-    stale.close()
-    discord = FakeDiscord(str(run / "discord-ipc-1"))
-
     games = {key: {"enabled": False} for key in load_daemon().GAMES}
     games["fakegame.exe"] = {"client_id": CLIENT, "details": "Jogo Falso",
                              "state": "Jogando", "large_text": "Jogo Falso",
@@ -184,6 +178,20 @@ def main():
     daemon = subprocess.Popen([sys.executable, "-I", str(DAEMON)], env=env,
                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     try:
+        # O jogo ja esta aberto, mas ainda nao ha um cliente para recebe-lo.
+        deadline = time.monotonic() + 8
+        while not status.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        tasks = pathlib.Path(f"/proc/{daemon.pid}/task")
+        time.sleep(0.2)
+        check("espera o cliente sem iniciar os detectores",
+              status.exists() and len(list(tasks.iterdir())) == 1)
+        # socket velho na frente: arquivo existe, ninguem escuta
+        stale = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        stale.bind(str(run / "discord-ipc-0"))
+        stale.close()
+        discord = FakeDiscord(str(run / "discord-ipc-1"))
+
         shown = discord.wait(lambda e: e[1] == CLIENT and e[2], 20)
         check("publicou a presenca do jogo, pulando o socket velho", bool(shown))
         if shown:
@@ -295,6 +303,19 @@ def main():
         back = discord.wait(lambda e: e[1] == CLIENT and e[2] and e[0] > mark, 12)
         check("volta sozinho quando o Discord fecha a conexao (Renderer reloaded)",
               bool(back), f"{back[0] - mark:.1f}s" if back else "nao voltou")
+        # O cliente sai por completo e depois volta, com o mesmo jogo aberto.
+        (run / "discord-ipc-0").unlink()
+        (run / "discord-ipc-1").rename(run / "cliente-fechado")
+        discord.close_all("Client quit")
+        tasks = pathlib.Path(f"/proc/{daemon.pid}/task")
+        deadline = time.monotonic() + 15
+        while len(list(tasks.iterdir())) > 1 and time.monotonic() < deadline:
+            time.sleep(0.1)
+        check("liberou os detectores quando o socket sumiu", len(list(tasks.iterdir())) == 1)
+        mark = time.time()
+        (run / "cliente-fechado").rename(run / "discord-ipc-1")
+        back = discord.wait(lambda e: e[1] == CLIENT and e[2] and e[0] > mark, 12)
+        check("republicou o jogo quando o cliente voltou", back and back[3] == game.pid)
         daemon.send_signal(signal.SIGTERM)
         logs.append(daemon.stdout.read())
         daemon.wait(timeout=10)

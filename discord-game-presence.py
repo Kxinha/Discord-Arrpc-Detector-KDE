@@ -14,10 +14,7 @@ Discord direto e publica a presenca enquanto o jogo estiver aberto.
     discord-game-presence --suggest        (uso da bandeja) apps abertos que a base
                                            do Discord reconhece, em JSON
 """
-import fcntl
 import glob
-import gzip
-import hashlib
 import json
 import math
 import os
@@ -27,15 +24,12 @@ import select
 import shutil
 import signal
 import socket
-import sqlite3
 import struct
 import subprocess
 import sys
 import threading
 import time
-import urllib.error
 import urllib.parse
-import urllib.request
 import zlib
 
 VERSION = "1.5.9"
@@ -157,19 +151,30 @@ def proc_start(pid):
 
 
 class Proc:
-    __slots__ = ("pid", "argv", "cmdline", "comm", "exe", "prog", "names",
-                 "argstr", "_start")
+    __slots__ = ("pid", "argv", "comm", "exe", "prog", "names", "_start")
 
-    def __init__(self, pid, argv, comm="", exe=""):
+    def __init__(self, pid, argv, comm="", exe="", previous=None):
         self.pid = pid
-        self.argv = argv
-        self.cmdline = " ".join(argv).strip()
         self.comm = comm
         self.exe = exe
-        self.prog, self.names = proc_names(argv, comm, exe)
-        self.argstr = (" ".join(argv[1:]) if len(argv) > 1
-                       else argv[0].partition(" ")[2])
+        if (previous is not None and previous.comm == comm
+                and previous.exe == exe and previous.argv == argv):
+            self.argv = previous.argv
+            self.prog, self.names = previous.prog, previous.names
+        else:
+            self.argv = argv
+            self.prog, self.names = proc_names(argv, comm, exe)
         self._start = False
+
+    @property
+    def cmdline(self):
+        return " ".join(self.argv).strip()
+
+    @property
+    def argstr(self):
+        if len(self.argv) == 1:
+            return self.argv[0].partition(" ")[2]
+        return " ".join(self.argv[1:])
 
     @property
     def start(self):
@@ -197,6 +202,7 @@ def processes():
         now = time.monotonic()
         if now - _SNAP["stamp"] < SNAPSHOT_TTL:
             return _SNAP["procs"]
+        previous = {proc.pid: proc for proc in _SNAP["procs"]}
         procs, mine = [], os.getpid()
         for entry in os.listdir("/proc"):
             if not entry.isdigit() or int(entry) == mine:
@@ -204,6 +210,8 @@ def processes():
             try:
                 with open(f"/proc/{entry}/cmdline", "rb") as f:
                     raw = f.read()
+                if not raw or raw.startswith(b"\0"):
+                    continue
                 with open(f"/proc/{entry}/comm", errors="replace") as f:
                     comm = f.read().strip()
             except OSError:
@@ -219,7 +227,8 @@ def processes():
                 exe = os.readlink(f"/proc/{entry}/exe")
             except OSError:
                 exe = ""
-            procs.append(Proc(int(entry), argv, comm, exe))
+            pid = int(entry)
+            procs.append(Proc(pid, argv, comm, exe, previous.get(pid)))
         _SNAP.update(stamp=now, procs=procs)
         return procs
 
@@ -588,6 +597,8 @@ def track_length(key, meta, video=None):
 
 def fetch_json(url):
     """GET simples que devolve JSON."""
+    import urllib.request
+
     request = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
     with urllib.request.urlopen(request, timeout=8) as r:
         return json.loads(r.read().decode("utf-8", "replace"))
@@ -595,6 +606,8 @@ def fetch_json(url):
 
 def youtube_length(video):
     """Duracao de um video do YouTube, lida da pagina (em microssegundos)."""
+    import urllib.request
+
     try:
         request = urllib.request.Request(
             f"https://www.youtube.com/watch?v={video}",
@@ -850,6 +863,8 @@ def history_url(title, files=None):
     cached = _HISTORY_CACHE.get(title)
     if cached and (cached[0] or now - cached[1] < 5):
         return cached[0]  # achado fica; nao achado tenta de novo em 5 s
+    import sqlite3
+
     cutoff = int((time.time() + WEBKIT_EPOCH - HISTORY_MAX_AGE) * 1_000_000)
     best = None
     for path in (files if files is not None else history_files()):
@@ -1089,8 +1104,10 @@ _WINDOWS_LOCK = threading.Lock()
 WINDOWS_TTL = 3
 
 
-def browser_windows():
-    """[(titulo da aba ativa, minimizada)] das janelas de navegador.
+def browser_windows(all_windows=False):
+    """[(titulo da aba ativa, minimizada)] das janelas de midia pelo KWin.
+
+    O diagnostico tambem conta as janelas sem um site de midia conhecido.
 
     O KWin conhece o titulo de cada janela (o do Chrome e o da aba ativa) e
     sabe se ela esta minimizada, coisa que o proprio Chrome nao fica sabendo
@@ -1098,7 +1115,7 @@ def browser_windows():
     esta na tela, e a navegacao sem midia fica de fora da presenca.
     """
     with _WINDOWS_LOCK:
-        if time.monotonic() - _WINDOWS["stamp"] < WINDOWS_TTL:
+        if not all_windows and time.monotonic() - _WINDOWS["stamp"] < WINDOWS_TTL:
             return _WINDOWS["list"]
         found, uuids = None, []
         # "window" lista todas as janelas; numa sessao traduzida a palavra
@@ -1115,8 +1132,13 @@ def browser_windows():
                 matches = []
             for match in matches:
                 caption = match[1] if len(match) > 1 else ""
-                if caption.endswith(BROWSER_SUFFIXES):
-                    uuids.append((match[0].split("_", 1)[-1], caption))
+                suffix = next((s for s in BROWSER_SUFFIXES if caption.endswith(s)), None)
+                if suffix:
+                    title = caption[:-len(suffix)]
+                    # A lista ja traz o titulo. So pergunta se esta minimizada
+                    # quando a janela pode contribuir para uma presenca.
+                    if all_windows or caption_service(title) or site_caption(title):
+                        uuids.append((match[0].split("_", 1)[-1], caption))
             if term == "window" and matches:
                 break
         windows = None if found is None else []
@@ -1132,7 +1154,8 @@ def browser_windows():
                 if caption.endswith(suffix):
                     windows.append((caption[:-len(suffix)], bool(info.get("minimized"))))
                     break
-        _WINDOWS.update(stamp=time.monotonic(), list=windows)
+        if not all_windows:
+            _WINDOWS.update(stamp=time.monotonic(), list=windows)
         return windows
 
 
@@ -1399,16 +1422,15 @@ _BROWSE = {}
 def browsing(service):
     """(aba, titulo atual) do servico ativa numa janela visivel, fora de uma
     pagina de player, ou None."""
-    windows = browser_windows()
+    windows = service_windows(service, browser_windows())
     if not windows:
         return None
     tabs = _newest([t for t in open_tabs() if media_service(t.url) == service
-                    and not is_player_page(t.url) and visible_tab(t, windows)])
+                    and not is_player_page(t.url) and t.selected])
     if not tabs:
         return None
     # o titulo gravado pode estar velho; o da janela, quando so ha uma, nao
-    captions = service_windows(service, windows)
-    return tabs[0], (captions[0] if len(captions) == 1 else tabs[0].title)
+    return tabs[0], (windows[0] if len(windows) == 1 else tabs[0].title)
 
 
 def browse_since(service, tab):
@@ -1481,6 +1503,9 @@ def _trim(cache, limit=500):
 def video_thumbnail(video):
     """Capa 16:9 sem tarja preta (maxresdefault) quando existe, senao a
     hqdefault, que todo video tem."""
+    import urllib.error
+    import urllib.request
+
     if video in _THUMBS:
         return _THUMBS[video]
     best = f"https://i.ytimg.com/vi/{video}/hqdefault.jpg"
@@ -1501,6 +1526,8 @@ def video_thumbnail(video):
 
 def youtube_oembed(video):
     """Titulo, canal e link do canal, pelo oEmbed publico do YouTube."""
+    import urllib.error
+
     if video in _OEMBED:
         return _OEMBED[video]
     try:
@@ -1517,6 +1544,8 @@ def youtube_oembed(video):
 
 def live_video_id(url):
     """Id do video de um link /@canal/live, pelo link canonico da pagina."""
+    import urllib.request
+
     if not is_live_page(url):
         return None
     cached = _LIVE_IDS.get(url)
@@ -1768,6 +1797,8 @@ def ytm_art(meta, url=None):
     """Capa da musica. O navegador nao publica uma capa utilizavel, entao:
     a capa do proprio video quando a pagina traz o id, senao a do album pela
     busca do iTunes."""
+    import urllib.request
+
     video = youtube_video_id(url or meta.get("xesam:url") or "")
     if video:
         return video_thumbnail(video)
@@ -2943,6 +2974,8 @@ def mc_server_names(instance=None, game_dir=None):
         return []
     data = path.read_bytes()
     if data[:2] == b"\x1f\x8b":
+        import gzip
+
         data = gzip.decompress(data)
     hosts = re.findall(rb"[a-zA-Z0-9][a-zA-Z0-9.\-]+\.[a-z]{2,}(?::\d+)?", data)
     return [h.decode() for h in dict.fromkeys(hosts)]
@@ -3800,9 +3833,9 @@ def session(key, game):
         status_showing(key, game, pid=pid, stale=bool(published) and not cleared and not closed)
 
 
-def watch(key, game):
+def watch(key, game, client_available=None):
     """Espera o app abrir, publica a presenca, repete."""
-    while not STOPPING.is_set():
+    while not STOPPING.is_set() and (client_available is None or client_available.is_set()):
         try:
             found = detect(key, game)
         except Exception as error:  # um detector quebrado nao derruba os outros
@@ -3986,6 +4019,8 @@ def detectable_cache():
 
 def detectable_apps(force=False):
     """A lista publica de jogos detectaveis do Discord, com cache em disco."""
+    import urllib.request
+
     cache = detectable_cache()
     try:
         fresh = time.time() - cache.stat().st_mtime < DETECTABLE_MAX_AGE
@@ -4118,6 +4153,8 @@ def is_newer(release, current=VERSION):
 
 
 def _fetch(url, timeout, accept=None):
+    import urllib.request
+
     headers = {"User-Agent": f"discord-game-presence/{VERSION}"}
     if accept:
         headers["Accept"] = accept
@@ -4210,6 +4247,8 @@ def release_sums(release, timeout=20):
 
 
 def download_checked(url, dest, expected, limit=UPDATE_LIMIT, timeout=60):
+    import hashlib
+
     digest, total = hashlib.sha256(), 0
     with _fetch(url, timeout) as response, open(dest, "wb") as out:
         while True:
@@ -4297,6 +4336,9 @@ def _install_package(kind, package):
 
 def install_update(release, kind=None, path=None):
     """Baixa, confere e instala a release. Nao reinicia nada (restart_services)."""
+    import fcntl
+    import urllib.error
+
     kind = kind or install_kind(path)
     files = update_files(release, kind)
     UPDATE_DIR.mkdir(parents=True, exist_ok=True)
@@ -4439,7 +4481,7 @@ def scan_report():
     if tabs:
         lines += ["", f"abas do Chrome lidas: {len(tabs)}, do YouTube: "
                       f"{sum(1 for t in tabs if media_service(t.url))}"]
-    windows = browser_windows()
+    windows = browser_windows(all_windows=True)
     lines.append("janelas do navegador pelo KWin: "
                  + ("sem KWin" if windows is None else str(len(windows))))
     return "\n".join(lines)
@@ -4468,14 +4510,16 @@ def main():
     for client_id, pid in leftover_targets(ids):  # restos de uma execucao anterior
         clear_presence(client_id, pid)
 
-    threads = []
+    threads = {}
+    client_available = threading.Event()
 
     def shutdown(*_):
         STOPPING.set()  # cada sessao apaga a sua presenca e fecha a conexao
         WAKE.set()
         deadline = time.monotonic() + 6
-        for thread in threads:
-            thread.join(timeout=max(0.1, deadline - time.monotonic()))
+        for thread in threads.values():
+            if thread.ident is not None:
+                thread.join(timeout=max(0.1, deadline - time.monotonic()))
         with _STATUS_LOCK:  # rede de seguranca, so para o que nao fechou
             left = recorded_targets({"pid": os.getpid(), **_STATUS})
         for client_id, pid in left:
@@ -4495,18 +4539,24 @@ def main():
     update_status(lambda s: s.update(reload=True))
     if not wait_pause():
         return
-    threads += [threading.Thread(target=watch, args=(key, game), daemon=True)
-                for key, game in active]
     if any(key == "cs2" for key, _game in active):
         # o CS2 so le o .cfg quando abre: gravado agora, ja vale na proxima
         # vez que o jogo abrir, sem precisar abrir duas vezes
         threading.Thread(target=cs2_install_cfg, daemon=True).start()
-    log(f"{VERSION}: vigiando {len(threads)} app(s): "
+    log(f"{VERSION}: vigiando {len(active)} app(s): "
         + ", ".join(sorted(game["large_text"] for _, game in active)))
-    for thread in threads:
-        thread.start()
-    while not STOPPING.wait(3600):
-        pass
+    while not STOPPING.is_set():
+        if ipc_path():
+            client_available.set()
+            for key, game in active:
+                if key not in threads or not threads[key].is_alive():
+                    thread = threading.Thread(target=watch, args=(key, game, client_available),
+                                              daemon=True)
+                    threads[key] = thread
+                    thread.start()
+        else:
+            client_available.clear()
+        STOPPING.wait(DETECT_POLL)
 
 
 if __name__ == "__main__":

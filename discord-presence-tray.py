@@ -213,8 +213,16 @@ def service_active():
     return systemctl("is-active", SERVICE).stdout.strip() == "active"
 
 
-def service_enabled():
-    return systemctl("is-enabled", SERVICE).stdout.strip() == "enabled"
+def service_states():
+    """Read both units in one call to the user manager."""
+    result = systemctl("show", "--property=Id,ActiveState,UnitFileState",
+                       SERVICE, TRAY_SERVICE)
+    states = {}
+    for block in result.stdout.split("\n\n"):
+        fields = dict(line.split("=", 1) for line in block.splitlines() if "=" in line)
+        if "Id" in fields:
+            states[fields["Id"]] = fields
+    return states
 
 
 def restart_daemon():
@@ -865,9 +873,9 @@ class Tray:
         config.set_submenu(self.build_config_menu())
         menu.append(config)
 
-        updates = Gtk.MenuItem(label="Updates")
-        updates.set_submenu(self.build_updates_menu())
-        menu.append(updates)
+        self.updates_item = Gtk.MenuItem(label="Updates")
+        self.updates_item.set_submenu(self.build_updates_menu())
+        menu.append(self.updates_item)
 
         report = Gtk.MenuItem(label="Report a problem")
         report_menu = Gtk.Menu()
@@ -968,9 +976,9 @@ class Tray:
         edit.set_submenu(self.build_edit_menu())
         menu.append(edit)
 
-        add = Gtk.MenuItem(label="Add a running app")
-        add.set_submenu(self.build_add_menu())
-        menu.append(add)
+        self.add_running_item = Gtk.MenuItem(label="Add a running app")
+        self.add_running_item.set_submenu(self.build_add_menu())
+        menu.append(self.add_running_item)
 
         remove = Gtk.MenuItem(label="Remove an app I added")
         remove.set_submenu(self.build_remove_menu())
@@ -1421,8 +1429,7 @@ class Tray:
 
     def set_kind(self, kind):
         self.kind = kind
-        self.rebuild_menu()
-        self.refresh()
+        self.updates_item.set_submenu(self.build_updates_menu())
         return False
 
     def announce_new_version(self):
@@ -1733,9 +1740,9 @@ class Tray:
         GLib.idle_add(self.show_suggestions, found)
 
     def show_suggestions(self, found):
-        self.suggestions = found
-        self.rebuild_menu()
-        self.refresh()
+        if self.suggestions != found:
+            self.suggestions = found
+            self.add_running_item.set_submenu(self.build_add_menu())
         return False
 
     def games_snapshot(self):
@@ -1746,7 +1753,10 @@ class Tray:
         """Repaint status from systemd and from what the daemon says it is
         showing; only scan for open apps when the daemon cannot tell."""
         self.config = read_config()
-        active = service_active()
+        units = service_states()
+        daemon_unit = units.get(SERVICE, {})
+        tray_unit = units.get(TRAY_SERVICE, {})
+        active = daemon_unit.get("ActiveState") == "active"
         paused = self.pause_until()
         if paused is None and "pause" in self.config:  # it ran out by itself
             self.config.pop("pause")
@@ -1766,9 +1776,8 @@ class Tray:
             status = "Daemon: paused until you resume"
         self.status_item.set_label(status)
         self.toggle_item.set_label("Stop daemon" if active else "Start daemon")
-        self.boot_item.set_active(service_enabled())
-        self.login_item.set_active(
-            systemctl("is-enabled", TRAY_SERVICE).stdout.strip() == "enabled")
+        self.boot_item.set_active(daemon_unit.get("UnitFileState") == "enabled")
+        self.login_item.set_active(tray_unit.get("UnitFileState") == "enabled")
         games = self.builtin_games()
         for proc, (item, _label) in getattr(self, "app_items", {}).items():
             item.set_active(self.app_enabled(proc, games.get(proc, {})))

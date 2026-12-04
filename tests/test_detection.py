@@ -15,6 +15,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest.mock import patch
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 
@@ -94,6 +95,20 @@ class ProcessRules(unittest.TestCase):
         self.assertIn("hl2", script.names)
         jar = Proc(17, ["java", "-Xmx2G", "-jar", "/games/Starbound.jar"])
         self.assertIn("starbound.jar", jar.names)
+
+    def test_process_snapshot_rechecks_identity_and_start_for_reused_pid(self):
+        old = Proc(17, ["python", "/games/old.py"], "python", "/usr/bin/python")
+        old._start = 1
+        same = Proc(17, list(old.argv), old.comm, old.exe, previous=old)
+        with patch.object(dgp, "proc_start", return_value=2):
+            self.assertEqual(same.start, 2)
+        for argv, comm, exe, name in (
+            (["python", "/games/new.py"], old.comm, old.exe, "new.py"),
+            (old.argv, "renamed", old.exe, "renamed"),
+            (old.argv, old.comm, "/games/newgame", "newgame"),
+        ):
+            with self.subTest(name=name):
+                self.assertIn(name, Proc(17, argv, comm, exe, previous=old).names)
 
     def test_truncated_comm(self):
         proc = Proc(18, ["/usr/bin/wine64-preloader"], comm="averyveryverylo")
@@ -670,6 +685,39 @@ class HeldPlayer(unittest.TestCase):
         props = {"PlaybackStatus": "Paused", "Metadata": {"xesam:title": "Aviso", "mpris:trackid": "T1"}}
         media = dgp.resolve_player("p", "chrome", props, tabs, [])
         self.assertEqual((media["service"], media["ad"]), (None, False))
+
+
+class BrowserWindows(unittest.TestCase):
+    def test_queries_details_only_for_media_windows(self):
+        captions = {
+            "other": "Issues - Google Chrome",
+            "youtube": "YouTube - Google Chrome",
+            "spotify": "Spotify – Web Player - Google Chrome",
+        }
+
+        def reply(*args):
+            if args[5] == "Match":
+                data = [[["window_" + key, caption] for key, caption in captions.items()]]
+            else:
+                key = args[-1]
+                data = [{"caption": captions[key], "minimized": key == "spotify"}]
+            return json.dumps({"data": data})
+
+        with patch.dict(dgp._WINDOWS, stamp=float("-inf"), list=None), \
+             patch.object(dgp, "busctl", side_effect=reply) as bus:
+            self.assertEqual(dgp.browser_windows(),
+                             [("YouTube", False), ("Spotify – Web Player", True)])
+            self.assertEqual([call.args[-1] for call in bus.call_args_list],
+                             ["window", "youtube", "spotify"])
+            dgp.browser_windows()
+            self.assertEqual(bus.call_count, 3)
+            self.assertIn(("Issues", False), dgp.browser_windows(all_windows=True))
+
+    def test_browsing_does_not_read_profiles_without_a_visible_service(self):
+        with patch.object(dgp, "browser_windows", return_value=[("YouTube", True)]), \
+             patch.object(dgp, "open_tabs") as tabs:
+            self.assertIsNone(dgp.browsing("youtube"))
+            tabs.assert_not_called()
 
 
 class OpenProfiles(unittest.TestCase):
