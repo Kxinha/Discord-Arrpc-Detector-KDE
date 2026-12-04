@@ -4,6 +4,15 @@ Release notes for each version. GitHub Actions publishes the section of a
 version as the notes of its release (see docs/RELEASING.md). Older versions
 are described on the [releases page](https://github.com/gabrielmf1998/Discord-Arrpc-Detector-KDE/releases).
 
+## 1.5.10
+
+Lower CPU use while Discord Presence runs in the background.
+
+* The daemon waits for the Discord IPC socket before starting detection and resumes automatically when the client comes back.
+* Process scans reuse names and arguments for unchanged processes. Browser detection skips unrelated KWin window details and only reads tabs for a visible media site when checking browsing activity.
+* The tray queries systemd once per refresh and updates only the affected submenu when the install type or app suggestions change.
+* Menos CPU em segundo plano. O detector aguarda o socket do Discord, reaproveita dados de processos e reduz consultas ao KWin. A bandeja faz uma consulta ao systemd por atualização.
+
 ## 1.5.9
 
 Games publish Rich Presence with their own process ID on Linux.
